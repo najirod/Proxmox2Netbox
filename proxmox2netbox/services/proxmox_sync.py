@@ -7,9 +7,12 @@ from typing import Any
 
 from django.contrib.contenttypes.models import ContentType
 
+from core.models import ObjectType
 from dcim.models import Device, DeviceRole, DeviceType, MACAddress, Manufacturer, Site
 from ipam.models import IPAddress
+from extras.models import CustomField
 from extras.models.tags import Tag, TaggedItem
+from netbox.plugins import get_plugin_config
 from virtualization.models import Cluster, ClusterType, VirtualDisk, VMInterface, VirtualMachine
 
 from proxmoxer import ProxmoxAPI
@@ -28,6 +31,9 @@ from proxmox2netbox.services._parse import (
 logger = logging.getLogger(__name__)
 
 MANAGED_TAG_SLUG = 'proxmox2netbox'
+REMOVED_TAG_SLUG = 'proxmox-removed'
+REMOVED_STATUS = 'decommissioning'
+VMID_CF_NAME = 'proxmox_vmid'
 PROXMOX_REQUEST_TIMEOUT = 30
 LEGACY_MANAGED_TAG_SLUGS = (
     'proxbox',
@@ -68,6 +74,40 @@ def _safe_add_tag(obj, tag):
         qs.exclude(pk=first.pk).delete()
         return
     TaggedItem.objects.create(content_type=content_type, object_id=obj.pk, tag=tag)
+
+
+def _add_tag(obj, tag):
+    # Unlike _safe_add_tag, never strips other tags (it would drop the managed tag).
+    if obj.pk is None:
+        return
+    content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
+    if TaggedItem.objects.filter(content_type=content_type, object_id=obj.pk, tag=tag).exists():
+        return
+    TaggedItem.objects.create(content_type=content_type, object_id=obj.pk, tag=tag)
+
+
+def _has_tag(obj, tag):
+    content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
+    return TaggedItem.objects.filter(content_type=content_type, object_id=obj.pk, tag=tag).exists()
+
+
+def _remove_tag(obj, tag):
+    content_type = ContentType.objects.get_for_model(obj, for_concrete_model=False)
+    deleted, _ = TaggedItem.objects.filter(content_type=content_type, object_id=obj.pk, tag=tag).delete()
+    return deleted > 0
+
+
+def _delete_removed_vms_enabled():
+    return bool(get_plugin_config('proxmox2netbox', 'delete_removed_vms', False))
+
+
+def _ensure_vmid_custom_field():
+    custom_field, _ = CustomField.objects.get_or_create(
+        name=VMID_CF_NAME,
+        defaults={'type': 'integer', 'label': 'Proxmox VMID', 'ui_editable': 'no'},
+    )
+    custom_field.object_types.add(ObjectType.objects.get_for_model(VirtualMachine))
+    return custom_field
 
 
 def _endpoint_hosts(endpoint):
@@ -174,6 +214,15 @@ def _ensure_base_objects(mode, site=None, device_type=None):
             'description': 'Objects managed by proxmox2netbox',
         },
     )
+    removed_tag, _ = Tag.objects.get_or_create(
+        slug=REMOVED_TAG_SLUG,
+        defaults={
+            'name': 'Proxmox Removed',
+            'color': '9e9e9e',
+            'description': 'VM no longer present in Proxmox',
+        },
+    )
+    _ensure_vmid_custom_field()
     manufacturer = None
     if device_type is None:
         manufacturer, _ = Manufacturer.objects.get_or_create(
@@ -207,6 +256,7 @@ def _ensure_base_objects(mode, site=None, device_type=None):
     )
     return {
         'tag': tag,
+        'removed_tag': removed_tag,
         'manufacturer': manufacturer,
         'device_type': device_type,
         'site': site,
@@ -284,6 +334,52 @@ def _try_agent_ips_by_mac(client, node, vmid):
     except Exception:
         logger.debug('Guest agent not available for qemu %s on node %s', vmid, node)
         return {}
+
+
+def _lxc_iface_addresses(iface):
+    # Older PVE returns inet/inet6 strings; newer adds an agent-style 'ip-addresses' list.
+    raw = []
+    for key in ('inet', 'inet6'):
+        value = iface.get(key) or []
+        if isinstance(value, str):
+            value = value.replace(',', ' ').split()
+        raw.extend(value)
+    for info in (iface.get('ip-addresses') or []):
+        addr = info.get('ip-address')
+        prefix_len = info.get('prefix')
+        if addr and prefix_len is not None:
+            raw.append(addr + '/' + str(prefix_len))
+    ips = []
+    for value in raw:
+        try:
+            net = _ipaddress.ip_interface(value)
+        except ValueError:
+            continue
+        if net.is_link_local or net.is_loopback:
+            continue
+        if str(net) not in ips:
+            ips.append(str(net))
+    return ips
+
+
+def _try_lxc_ips_by_mac(client, node, vmid):
+    """Return {MAC_UPPER: [ip_string, ...]} from the runtime LXC interfaces API."""
+    try:
+        ifaces = client.nodes(node).lxc(vmid).interfaces.get() or []
+    except Exception:
+        logger.debug('Runtime interfaces not available for lxc %s on node %s', vmid, node)
+        return {}
+    by_mac = {}
+    for iface in ifaces:
+        if (iface.get('name') or '').lower() == 'lo':
+            continue
+        mac = (iface.get('hwaddr') or '').upper().strip()
+        if not mac or mac == '00:00:00:00:00:00':
+            continue
+        ips = _lxc_iface_addresses(iface)
+        if ips:
+            by_mac[mac] = ips
+    return by_mac
 
 
 def _sync_iface_ips(vm, iface, ip_strings, vrf=None, tag=None, prune_stale=True):
@@ -440,10 +536,13 @@ def _upsert_vm_interfaces(
         # IPs for THIS interface from config
         ip_strs = config_ips_by_idx.get(idx, [])
 
-        # Fallback: QEMU guest agent — match by MAC so IPs go to the right interface
-        if sync_ips and use_guest_agent_ips and not ip_strs and vm_type == 'qemu' and client and node and vmid and mac:
+        # Fallback: QEMU guest agent / LXC runtime interfaces — match by MAC so IPs go to the right interface
+        if sync_ips and use_guest_agent_ips and not ip_strs and client and node and vmid and mac:
             if agent_ips_by_mac is None:
-                agent_ips_by_mac = _try_agent_ips_by_mac(client, node, vmid)
+                if vm_type == 'lxc':
+                    agent_ips_by_mac = _try_lxc_ips_by_mac(client, node, vmid)
+                else:
+                    agent_ips_by_mac = _try_agent_ips_by_mac(client, node, vmid)
             ip_strs = agent_ips_by_mac.get(mac, [])
 
         if sync_ips:
@@ -597,6 +696,8 @@ def _prefetch_vm_data(client, node_name, vms_raw, vm_type, max_workers=8, use_gu
         agent_ips = {}
         if use_guest_agent_ips and vm_type == 'qemu':
             agent_ips = _try_agent_ips_by_mac(client, node_name, vmid)
+        elif use_guest_agent_ips and vm_type == 'lxc':
+            agent_ips = _try_lxc_ips_by_mac(client, node_name, vmid)
         return vmid, config, agent_ips
 
     with ThreadPoolExecutor(max_workers=min(max_workers, len(vms_raw))) as executor:
@@ -611,15 +712,126 @@ def _prefetch_vm_data(client, node_name, vms_raw, vm_type, max_workers=8, use_gu
     return results
 
 
+def _node_device_map(endpoint, cluster, node_names):
+    # Same name resolution as _sync_nodes: mapping custom_name first, then node name.
+    custom_names = {
+        m.node_name: m.custom_name
+        for m in ProxmoxNodeTypeMapping.objects.filter(endpoint=endpoint)
+    }
+    result = {}
+    for node_name in node_names:
+        device = None
+        custom_name = custom_names.get(node_name)
+        if custom_name:
+            device = Device.objects.filter(name=custom_name, cluster=cluster).order_by('pk').first()
+        if device is None:
+            device = Device.objects.filter(name=node_name, cluster=cluster).order_by('pk').first()
+        if device is not None:
+            result[node_name] = device
+    return result
+
+
+def _get_vmid(vm):
+    value = (vm.custom_field_data or {}).get(VMID_CF_NAME)
+    return int(value) if value is not None else None
+
+
+def _find_vm(cluster, vmid, vm_name):
+    lookup = {'custom_field_data__' + VMID_CF_NAME: int(vmid)}
+    vm = VirtualMachine.objects.filter(cluster=cluster, **lookup).order_by('pk').first()
+    if vm is not None:
+        return vm
+    # Name fallback only adopts records without a VMID (first run after upgrade).
+    for candidate in VirtualMachine.objects.filter(cluster=cluster, name__iexact=vm_name).order_by('pk'):
+        if _get_vmid(candidate) is None:
+            return candidate
+    return None
+
+
+def _resolve_vm(cluster, vmid, vm_name, removed_tag):
+    vm = _find_vm(cluster, vmid, vm_name)
+    if vm is not None and _has_tag(vm, removed_tag) and vm.name.lower() != vm_name.lower():
+        # Proxmox reused the VMID of a removed guest for a different VM: release the old record.
+        logger.warning('VMID %s reused by %s: detaching it from removed VM %s', vmid, vm_name, vm.name)
+        data = dict(vm.custom_field_data or {})
+        data[VMID_CF_NAME] = None
+        vm.custom_field_data = data
+        vm.save(update_fields=['custom_field_data'])
+        vm = None
+    if vm is not None:
+        return vm
+    # A re-created guest (new VMID, same name) takes over its removed predecessor.
+    for candidate in VirtualMachine.objects.filter(cluster=cluster, name__iexact=vm_name).order_by('pk'):
+        if _has_tag(candidate, removed_tag):
+            return candidate
+    return None
+
+
+def _name_taken(cluster, vm_name, exclude_pk=None):
+    qs = VirtualMachine.objects.filter(cluster=cluster, name__iexact=vm_name)
+    if exclude_pk is not None:
+        qs = qs.exclude(pk=exclude_pk)
+    return qs.exists()
+
+
+def _apply_vm_identity(vm, vmid, vm_name, cluster):
+    update_fields = []
+    if _get_vmid(vm) != int(vmid):
+        data = dict(vm.custom_field_data or {})
+        data[VMID_CF_NAME] = int(vmid)
+        vm.custom_field_data = data
+        update_fields.append('custom_field_data')
+    if vm.name != vm_name:
+        if _name_taken(cluster, vm_name, exclude_pk=vm.pk):
+            logger.warning('Not renaming VM %s to %s: name already used in cluster %s', vm.name, vm_name, cluster)
+        else:
+            vm.name = vm_name
+            update_fields.append('name')
+    return update_fields
+
+
+def _mark_removed_vms(cluster, base, seen_pks, roles, delete):
+    """Flag (or delete) plugin-managed VMs of the synced types that Proxmox no longer reports."""
+    counters = {'removed_vms': 0, 'deleted_vms': 0}
+    if not roles:
+        return counters
+    removed_tag = base['removed_tag']
+    candidates = VirtualMachine.objects.filter(
+        cluster=cluster,
+        tags__slug=MANAGED_TAG_SLUG,
+        role__in=roles,
+    ).exclude(pk__in=seen_pks)
+    for vm in candidates:
+        if delete:
+            logger.warning('Deleting VM %s: no longer present in Proxmox', vm.name)
+            vm.delete()
+            counters['deleted_vms'] += 1
+            continue
+        changed = False
+        if vm.status != REMOVED_STATUS:
+            vm.status = REMOVED_STATUS
+            vm.save(update_fields=['status'])
+            changed = True
+        if not _has_tag(vm, removed_tag):
+            _add_tag(vm, removed_tag)
+            changed = True
+        if changed:
+            logger.warning('Marked VM %s as removed: no longer present in Proxmox', vm.name)
+            counters['removed_vms'] += 1
+    return counters
+
+
 def _sync_vms(session, cluster, base):
     client = session.client
     tag = base['tag']
+    removed_tag = base['removed_tag']
     qemu_role = base['qemu_role']
     lxc_role = base['lxc_role']
     site = base['site']
     vrf = getattr(session.endpoint, 'netbox_vrf', None)
     counters = {'created_vms': 0, 'updated_vms': 0, 'created_ifaces': 0, 'updated_ifaces': 0,
-                'created_disks': 0, 'updated_disks': 0, 'deleted_disks': 0}
+                'created_disks': 0, 'updated_disks': 0, 'deleted_disks': 0, 'skipped_vms': 0,
+                'removed_vms': 0, 'deleted_vms': 0}
     nodes_raw = client.nodes.get() or []
     endpoint = session.endpoint
     vm_types = []
@@ -630,6 +842,12 @@ def _sync_vms(session, cluster, base):
     if not vm_types:
         return counters
 
+    seen_pks = set()
+    # Without a complete VM inventory, absence from Proxmox proves nothing.
+    fetch_failed = not nodes_raw
+    node_devices = _node_device_map(
+        endpoint, cluster, [n.get('node') for n in nodes_raw if n.get('node')]
+    )
     for node_data in nodes_raw:
         node_name = node_data.get('node', '')
         if not node_name:
@@ -642,6 +860,7 @@ def _sync_vms(session, cluster, base):
                     vms_raw = client.nodes(node_name).qemu.get() or []
             except Exception:
                 logger.warning('Failed to fetch %s list from node %s', vm_type, node_name)
+                fetch_failed = True
                 continue
 
             # Parallel prefetch of VM configs and, when enabled, guest-agent IPs.
@@ -668,16 +887,27 @@ def _sync_vms(session, cluster, base):
                 if raw_mem:
                     memory_mb = int(raw_mem) // (1024 * 1024)
                 role = qemu_role if vm_type == 'qemu' else lxc_role
-                vm = VirtualMachine.objects.filter(name=vm_name, cluster=cluster).order_by('pk').first()
+                node_device = node_devices.get(node_name)
+                vm = _resolve_vm(cluster, vmid, vm_name, removed_tag)
                 if vm is None:
+                    if _name_taken(cluster, vm_name):
+                        logger.warning(
+                            'Skipping %s %s: name %s already used by another VM in cluster %s',
+                            vm_type, vmid, vm_name, cluster,
+                        )
+                        counters['skipped_vms'] += 1
+                        continue
                     create_kwargs = {
                         'name': vm_name,
                         'cluster': cluster,
                         'status': status,
                         'role': role,
+                        'custom_field_data': {VMID_CF_NAME: int(vmid)},
                     }
                     if site is not None:
                         create_kwargs['site'] = site
+                    if node_device is not None:
+                        create_kwargs['device'] = node_device
                     if vcpus is not None:
                         create_kwargs['vcpus'] = vcpus
                     if memory_mb is not None:
@@ -685,7 +915,7 @@ def _sync_vms(session, cluster, base):
                     vm = VirtualMachine.objects.create(**create_kwargs)
                     counters['created_vms'] += 1
                 else:
-                    update_fields = []
+                    update_fields = _apply_vm_identity(vm, vmid, vm_name, cluster)
                     if not vm.status == status:
                         vm.status = status
                         update_fields.append('status')
@@ -695,6 +925,9 @@ def _sync_vms(session, cluster, base):
                     if not vm.role_id == role.pk:
                         vm.role = role
                         update_fields.append('role')
+                    if node_device is not None and vm.device_id != node_device.pk:
+                        vm.device = node_device
+                        update_fields.append('device')
                     if vcpus is not None and not vm.vcpus == vcpus:
                         vm.vcpus = vcpus
                         update_fields.append('vcpus')
@@ -704,7 +937,10 @@ def _sync_vms(session, cluster, base):
                     if update_fields:
                         vm.save(update_fields=update_fields)
                         counters['updated_vms'] += 1
+                    if _has_tag(vm, removed_tag):
+                        _remove_tag(vm, removed_tag)
                 _safe_add_tag(vm, tag)
+                seen_pks.add(vm.pk)
 
                 vm_prefetched = prefetched.get(vmid, {})
                 config = vm_prefetched.get('config', {})
@@ -733,6 +969,16 @@ def _sync_vms(session, cluster, base):
                     )
                 if primary_ip_candidates:
                     _set_vm_primary_ips(vm, primary_ip_candidates, vrf=vrf)
+
+    if fetch_failed:
+        logger.warning('Skipping removed-VM check for cluster %s: VM inventory incomplete', cluster)
+        return counters
+    roles = []
+    if 'qemu' in vm_types:
+        roles.append(qemu_role)
+    if 'lxc' in vm_types:
+        roles.append(lxc_role)
+    counters.update(_mark_removed_vms(cluster, base, seen_pks, roles, _delete_removed_vms_enabled()))
     return counters
 
 

@@ -24,6 +24,10 @@ Implemented sync flows:
 - Proxmox QEMU/LXC VMs → NetBox `virtualization.VirtualMachine`
 - VM interfaces from Proxmox config → NetBox `virtualization.VMInterface`, with per-interface IP assignment
 - QEMU guest-agent IPs as fallback when static config lacks IPs (MAC-based interface matching)
+- LXC runtime IPs (`/nodes/{node}/lxc/{vmid}/interfaces`) as fallback for DHCP containers (MAC-based matching, uses the guest-agent fallback toggle; needs `VM.Audit`)
+- VMs are identified by Proxmox VMID (custom field `proxmox_vmid`, created automatically); renames in Proxmox rename the NetBox VM instead of creating a duplicate
+- VM host (`device`) is set to the Proxmox node device and follows migrations
+- Plugin-managed VMs no longer reported by Proxmox are set to `decommissioning` and tagged `proxmox-removed` (or deleted, see below); skipped when any node's VM list cannot be fetched
 - Endpoint-level **Site** and **VRF** mapping — devices and IPs are placed in the correct NetBox Site/VRF
 - Endpoint-level **Node Device Type** — select a real NetBox DeviceType (e.g. Dell PowerEdge R740) for synced nodes; falls back to generic *Proxmox Node* type
 - **Per-node Device Type Mapping** — override device type per individual node name via *Node Type Mappings* UI (`Plugins → Proxmox2NetBox → Configuration → Node Type Mappings`)
@@ -72,6 +76,18 @@ In NetBox `configuration.py`:
 
 ```python
 PLUGINS = ["proxmox2netbox"]
+```
+
+Optional plugin settings:
+
+```python
+PLUGINS_CONFIG = {
+    "proxmox2netbox": {
+        # Delete plugin-managed VMs that disappeared from Proxmox instead of
+        # marking them decommissioning + tag "proxmox-removed".
+        "delete_removed_vms": False,
+    },
+}
 ```
 
 ### 3. Run migrations/static

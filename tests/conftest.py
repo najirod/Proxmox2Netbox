@@ -39,7 +39,7 @@ class _PluginConfig:
 
 
 _stub("netbox")
-_stub("netbox.plugins", PluginConfig=_PluginConfig)
+_stub("netbox.plugins", PluginConfig=_PluginConfig, get_plugin_config=lambda plugin, key, default=None: default)
 _stub("netbox.models")
 _stub("netbox.jobs", JobFailed=Exception, JobRunner=object)
 _stub("netbox.context")

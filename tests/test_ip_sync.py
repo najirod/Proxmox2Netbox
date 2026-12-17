@@ -21,7 +21,10 @@ _SYNC_PATH = os.path.join(_ROOT, "proxmox2netbox", "services", "proxmox_sync.py"
 def _load_sync_module():
     _stub("dcim.models", Device=object, DeviceRole=object, DeviceType=object, MACAddress=object, Manufacturer=object, Site=object)
     _stub("ipam.models", IPAddress=object)
+    _stub("extras.models", CustomField=object)
     _stub("extras.models.tags", Tag=object, TaggedItem=object)
+    _stub("core")
+    _stub("core.models", ObjectType=object)
     _stub("virtualization.models", Cluster=object, ClusterType=object, VirtualDisk=object, VMInterface=object, VirtualMachine=object)
     _stub("proxmox2netbox")
     _stub("proxmox2netbox.services")

@@ -144,3 +144,9 @@ dmypy.json
 # other stuff
 .vscode
 .DS_Store
+
+# Claude Code local settings
+.claude/
+
+# JetBrains IDE
+.idea/

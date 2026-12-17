@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.12+fork.1] - 2026-12-17
+
+### Added
+
+- VMs are matched by Proxmox VMID stored in the `proxmox_vmid` custom field
+  (created automatically, read-only in the UI). Existing VMs are adopted by
+  name on the first run. Renaming a VM in Proxmox renames it in NetBox; a name
+  collision is logged and the VM is skipped instead of aborting the sync.
+- VM `device` (host) is set to the Proxmox node device and updated on migration.
+- Plugin-managed VMs that Proxmox no longer reports are set to
+  `decommissioning` and tagged `proxmox-removed`; with
+  `PLUGINS_CONFIG['proxmox2netbox']['delete_removed_vms'] = True` they are
+  deleted instead. The check is skipped when any node's VM list cannot be
+  fetched, and only covers VM types enabled on the endpoint. VMs that reappear
+  lose the tag and get their status back from Proxmox. A VMID reused by a
+  different guest is detached from the removed record instead of taking it
+  over; a guest re-created under a new VMID adopts its removed same-name record.
+- LXC containers without static IPs get their runtime IPs from the
+  `/nodes/{node}/lxc/{vmid}/interfaces` API (MAC-matched, honours the
+  guest-agent IP fallback toggle).
+- New sync counters: `skipped_vms`, `removed_vms`, `deleted_vms`.
+
 ## [1.2.12] - 2026-08-10
 
 ### Security
